@@ -52,6 +52,7 @@ jobs:
         run: |
           docker run -d --name app \
             -e APP_ENV=test \
+            -e COGNI_REPO_PATH=/app \
             -e PORT=3200 \
             -e AUTH_SECRET=test-v0-secret-min-32-chars-xxxxxxxxxxxx \
             -e NEXTAUTH_SECRET=test-v0-secret-min-32-chars-xxxxxxxxxxxx \
