@@ -1,0 +1,36 @@
+{
+  "name": "@cogni/node-template-graphs",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --config vitest.config.ts --passWithNoTests"
+  },
+  "dependencies": {
+    "@cogni/ai-core": "https://github.com/cogni-test-org/nt-v0-sandbox/releases/download/v0-proof-1/cogni-ai-core-0.0.0.tgz",
+    "@cogni/ai-tools": "https://github.com/cogni-dao/node-template/releases/download/ai-tools-v0.31.0/cogni-dao-ai-tools-0.31.0.tgz",
+    "@cogni-dao/work-items": "https://github.com/cogni-dao/node-template/releases/download/work-items-v0.31.0/cogni-dao-work-items-0.31.0.tgz",
+    "@cogni-dao/knowledge-store": "https://github.com/cogni-dao/node-template/releases/download/knowledge-store-v0.31.0/cogni-dao-knowledge-store-0.31.0.tgz",
+    "@cogni-dao/metrics": "https://github.com/cogni-dao/node-template/releases/download/metrics-v0.31.0/cogni-dao-metrics-0.31.0.tgz",
+    "@cogni/langgraph-graphs": "https://github.com/cogni-dao/node-template/releases/download/langgraph-graphs-v0.14.0/cogni-dao-langgraph-graphs-0.14.0.tgz"
+  },
+  "devDependencies": {
+    "tsup": "^8.5.1",
+    "typescript": "^5",
+    "vite-tsconfig-paths": "^5.1.4",
+    "vitest": "^4.0.9"
+  }
+}

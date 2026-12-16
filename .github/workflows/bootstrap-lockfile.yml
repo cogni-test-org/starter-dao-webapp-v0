@@ -1,0 +1,31 @@
+name: Refresh Lockfile
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  lockfile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Resolve anonymous .tgz tarballs into existing pnpm-lock.yaml (preserving third-party pins)
+        run: |
+          pnpm install --no-frozen-lockfile --ignore-scripts
+      - name: Commit pnpm-lock.yaml
+        run: |
+          git config user.name "cogni-sandbox-bot"
+          git config user.email "bot@cogni-test-org.invalid"
+          git add pnpm-lock.yaml
+          if git diff --cached --quiet; then
+            echo "No lockfile changes"
+          else
+            git commit -m "chore: refresh frozen pnpm-lock.yaml for 0-packages tarballs"
+            git push
+          fi

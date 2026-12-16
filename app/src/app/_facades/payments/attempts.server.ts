@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2025 Cogni-DAO
+
+/**
+ * Module: `@app/_facades/payments/attempts.server`
+ * Purpose: App-layer wiring for payment attempts. Resolves dependencies (including post-credit funding deps), delegates to feature services, and maps port types to contract DTOs.
+ * Scope: Server-only facade. Handles billing account resolution from session user, builds PostCreditFundingDeps from container, maps Date to ISO string for contract compliance; does not perform direct persistence or HTTP handling.
+ * Invariants: Billing account from the session, or an org account identity's resolveFundingAccount admits (org:admin only); state transition events include chainId and errorCode; post-credit funding deps threaded to service layer (not invoked in facade).
+ * Side-effects: IO (via PaymentAttemptUserRepository, PaymentAttemptServiceRepository, AccountService, ServiceAccountService, OnChainVerifier, PostCreditFundingDeps ports).
+ * Notes: Facades own DTO mapping. Emits payments.verified on CREDITED transitions. buildPostCreditFundingDeps() constructs settlement deps (treasury + ledger) from container when at least one downstream port is available. Provider top-up was retired (OpenRouter 410'd programmatic crypto top-up).
+ * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/payments-design.md, src/contracts/AGENTS.md
+ * @public
+ */
+
+import type {
+	PaymentIntentOutput,
+	PaymentStatusOutput,
+	PaymentSubmitOutput,
+} from "@cogni/node-contracts";
+import type { SessionUser } from "@cogni/node-shared";
+import { getAddress } from "viem";
+import { type Container, getContainer } from "@/bootstrap/container";
+import type { PostCreditFundingDeps } from "@/features/payments/application/confirmCreditsPurchase";
+import { WalletRequiredError } from "@/features/payments/errors";
+import {
+	createIntent,
+	getStatus,
+	submitTxHash,
+} from "@/features/payments/services/paymentService";
+import { resolveBoundWallet, resolvePaymentAccount } from "./funding-account.server";
+import type {
+	PaymentsIntentCreatedEvent,
+	PaymentsStateTransitionEvent,
+	PaymentsStatusReadEvent,
+	PaymentsVerifiedEvent,
+	RequestContext,
+} from "@/shared/observability";
+
+/**
+ * Build PostCreditFundingDeps from the container.
+ * Returns undefined when no downstream settlement port is available (no-op at service layer).
+ */
+function buildPostCreditFundingDeps(
+	container: Container,
+	log: PostCreditFundingDeps["log"],
+	orgFundingFallbackActorUserId?: string,
+): PostCreditFundingDeps | undefined {
+	// Only build deps when at least one downstream port (or an org-funding log) is present
+	if (!container.treasurySettlement && !container.financialLedger && !orgFundingFallbackActorUserId) {
+		return undefined;
+	}
+
+	return {
+		treasurySettlement: container.treasurySettlement,
+		financialLedger: container.financialLedger,
+		log,
+		...(orgFundingFallbackActorUserId ? { orgFundingFallbackActorUserId } : {}),
+	};
+}
+
+/**
+ * Creates payment intent facade
+ * Resolves billing account from session, delegates to feature service
+ *
+ * @param params - Session user and payment amount
+ * @param ctx - Request context for logging
+ * @returns Payment intent with on-chain transfer parameters
+ * @throws Error if user not provisioned or amount invalid
+ */
+export async function createPaymentIntentFacade(
+	params: {
+		sessionUser: SessionUser;
+		amountUsdCents: number;
+		/** An org account to fund instead of the caller's own; identity decides (org:admin only). */
+		billingAccountId?: string | undefined;
+	},
+	ctx: RequestContext,
+): Promise<PaymentIntentOutput> {
+	const start = performance.now();
+	const container = getContainer();
+	const { clock } = container;
+
+	const { rlsUserId, billingAccount } = await resolvePaymentAccount(
+		container,
+		params.sessionUser,
+		params.billingAccountId,
+	);
+	const userRepo = container.paymentAttemptsForUser(rlsUserId);
+
+	// Enrich context with business identifiers
+	const enrichedCtx: RequestContext = {
+		...ctx,
+		log: ctx.log.child({
+			userId: params.sessionUser.id,
+			billingAccountId: billingAccount.id,
+		}),
+	};
+
+	const walletAddress = await resolveBoundWallet(container, params.sessionUser);
+	if (!walletAddress) {
+		throw new WalletRequiredError();
+	}
+	const fromAddress = getAddress(walletAddress);
+
+	const result = await createIntent(userRepo, clock, {
+		billingAccountId: billingAccount.id,
+		fromAddress,
+		amountUsdCents: params.amountUsdCents,
+		createdByUserId: params.sessionUser.id,
+	});
+
+	// Log domain event
+	const event: PaymentsIntentCreatedEvent = {
+		event: "payments.intent_created",
+		routeId: ctx.routeId,
+		reqId: ctx.reqId,
+		billingAccountId: billingAccount.id,
+		paymentIntentId: result.attemptId,
+		chainId: result.chainId,
+		durationMs: performance.now() - start,
+	};
+	enrichedCtx.log.info(event, "payment intent created");
+
+	return {
+		attemptId: result.attemptId,
+		chainId: result.chainId,
+		token: result.token,
+		to: result.to,
+		amountRaw: result.amountRaw,
+		amountUsdCents: result.amountUsdCents,
+		expiresAt: result.expiresAt.toISOString(),
+	};
+}
+
+/**
+ * Submits payment transaction hash facade
+ * Resolves billing account from session, delegates to feature service
+ *
+ * @param params - Session user, attempt ID, and transaction hash
+ * @param ctx - Request context for logging
+ * @returns Payment status after submission and verification attempt
+ * @throws Error if attempt not found or not owned
+ */
+export async function submitPaymentTxHashFacade(
+	params: {
+		sessionUser: SessionUser;
+		attemptId: string;
+		txHash: string;
+		billingAccountId?: string | undefined;
+	},
+	ctx: RequestContext,
+): Promise<PaymentSubmitOutput> {
+	const start = performance.now();
+	const container = getContainer();
+	const {
+		paymentAttemptServiceRepository: serviceRepo,
+		onChainVerifier,
+		clock,
+	} = container;
+
+	const { rlsUserId, billingAccount, orgFunding } = await resolvePaymentAccount(
+		container,
+		params.sessionUser,
+		params.billingAccountId,
+	);
+	const accountService = container.accountsForUser(rlsUserId);
+	const userRepo = container.paymentAttemptsForUser(rlsUserId);
+
+	// Enrich context with business identifiers
+	const enrichedCtx: RequestContext = {
+		...ctx,
+		log: ctx.log.child({
+			userId: params.sessionUser.id,
+			billingAccountId: billingAccount.id,
+		}),
+	};
+
+	const result = await submitTxHash(
+		userRepo,
+		serviceRepo,
+		accountService,
+		container.serviceAccountService,
+		onChainVerifier,
+		clock,
+		enrichedCtx.log,
+		{
+			attemptId: params.attemptId,
+			billingAccountId: billingAccount.id,
+			defaultVirtualKeyId: billingAccount.defaultVirtualKeyId,
+			txHash: params.txHash,
+		},
+		buildPostCreditFundingDeps(
+			container,
+			enrichedCtx.log,
+			orgFunding ? params.sessionUser.id : undefined,
+		),
+	);
+
+	// Log domain event (state transition)
+	const event: PaymentsStateTransitionEvent = {
+		event: "payments.state_transition",
+		routeId: ctx.routeId,
+		reqId: ctx.reqId,
+		billingAccountId: billingAccount.id,
+		paymentIntentId: result.attemptId,
+		toStatus: result.status,
+		chainId: result.chainId,
+		txHash: result.txHash,
+		errorCode: result.errorCode,
+		durationMs: performance.now() - start,
+	};
+	enrichedCtx.log.info(event, "payment state transition");
+
+	// Emit verified event when submit triggers immediate verification + settlement
+	if (result.status === "CREDITED") {
+		const verifiedEvent: PaymentsVerifiedEvent = {
+			event: "payments.verified",
+			routeId: ctx.routeId,
+			reqId: ctx.reqId,
+			billingAccountId: billingAccount.id,
+			paymentIntentId: result.attemptId,
+			chainId: result.chainId,
+			txHash: result.txHash,
+			durationMs: performance.now() - start,
+		};
+		enrichedCtx.log.info(verifiedEvent, "payment verified and credited");
+	}
+
+	return {
+		attemptId: result.attemptId,
+		status: result.status,
+		txHash: result.txHash,
+		errorCode: result.errorCode,
+		errorMessage: result.errorMessage,
+	};
+}
+
+/**
+ * Gets payment status facade
+ * Resolves billing account from session, delegates to feature service
+ *
+ * @param params - Session user and attempt ID
+ * @param ctx - Request context for logging
+ * @returns Payment status with client-visible status mapping
+ * @throws Error if attempt not found or not owned
+ */
+export async function getPaymentStatusFacade(
+	params: {
+		sessionUser: SessionUser;
+		attemptId: string;
+		billingAccountId?: string | undefined;
+	},
+	ctx: RequestContext,
+): Promise<PaymentStatusOutput> {
+	const start = performance.now();
+	const container = getContainer();
+	const {
+		paymentAttemptServiceRepository: serviceRepo,
+		onChainVerifier,
+		clock,
+	} = container;
+
+	const { rlsUserId, billingAccount, orgFunding } = await resolvePaymentAccount(
+		container,
+		params.sessionUser,
+		params.billingAccountId,
+	);
+	const accountService = container.accountsForUser(rlsUserId);
+	const userRepo = container.paymentAttemptsForUser(rlsUserId);
+
+	// Enrich context with business identifiers
+	const enrichedCtx: RequestContext = {
+		...ctx,
+		log: ctx.log.child({
+			userId: params.sessionUser.id,
+			billingAccountId: billingAccount.id,
+		}),
+	};
+
+	const result = await getStatus(
+		userRepo,
+		serviceRepo,
+		accountService,
+		container.serviceAccountService,
+		onChainVerifier,
+		clock,
+		enrichedCtx.log,
+		{
+			attemptId: params.attemptId,
+			billingAccountId: billingAccount.id,
+			defaultVirtualKeyId: billingAccount.defaultVirtualKeyId,
+		},
+		buildPostCreditFundingDeps(
+			container,
+			enrichedCtx.log,
+			orgFunding ? params.sessionUser.id : undefined,
+		),
+	);
+
+	// Log domain event (read operation)
+	const readEvent: PaymentsStatusReadEvent = {
+		event: "payments.status_read",
+		routeId: ctx.routeId,
+		reqId: ctx.reqId,
+		billingAccountId: billingAccount.id,
+		paymentIntentId: result.attemptId,
+		status: result.clientStatus,
+		durationMs: performance.now() - start,
+	};
+	enrichedCtx.log.info(readEvent, "payment status read");
+
+	// Emit verified event when status poll discovers a CREDITED payment
+	if (result.status === "CREDITED" && result.txHash) {
+		const verifiedEvent: PaymentsVerifiedEvent = {
+			event: "payments.verified",
+			routeId: ctx.routeId,
+			reqId: ctx.reqId,
+			billingAccountId: billingAccount.id,
+			paymentIntentId: result.attemptId,
+			chainId: result.chainId,
+			txHash: result.txHash,
+			durationMs: performance.now() - start,
+		};
+		enrichedCtx.log.info(verifiedEvent, "payment verified and credited");
+	}
+
+	// Map port types (Date) to contract types (ISO string)
+	return {
+		attemptId: result.attemptId,
+		status: result.clientStatus as
+			| "PENDING_VERIFICATION"
+			| "CONFIRMED"
+			| "FAILED",
+		txHash: result.txHash,
+		amountUsdCents: result.amountUsdCents,
+		errorCode: result.errorCode,
+		createdAt: result.createdAt.toISOString(),
+	};
+}

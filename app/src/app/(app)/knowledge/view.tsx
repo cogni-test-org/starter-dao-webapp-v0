@@ -1,0 +1,866 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2025 Cogni-DAO
+
+/**
+ * Module: `@app/(app)/knowledge/view`
+ * Purpose: Client knowledge dashboard. Tab-intent dashboard with bounded Browse/Graph and legacy grids for
+ *   Browse mode (knowledge entries on `main`) and Inbox mode (open external-agent
+ *   contributions), plus Graph, Chains and Domains peers. One WAI-ARIA
+ *   tablist and URL-driven mode.
+ * Scope: Presentation. Fetches data via React Query; mutates via direct fetch.
+ * Invariants:
+ *   - HEADER_OWNS_SORT_AND_FILTER (column dropdowns).
+ *   - SINGLE_COLUMNS_TOGGLE (toolbar, not per-column).
+ *   - URL_DRIVEN_MODE; inactive tabs do not start reads.
+ *   - Cookie-session merges only — no Bearer header is ever sent from this page.
+ * Side-effects: IO (GET /knowledge, GET /knowledge/contributions, POST .../merge, POST .../close).
+ * Links: https://node-template.cognidao.org/knowledge/knowledge-write-contract, [/work view](../work/view.tsx)
+ * @public
+ */
+
+"use client";
+
+import type {
+  ContributionRecord,
+  DomainRow,
+  DomainsListResponse,
+  KnowledgeBrowsePage,
+  KnowledgeListResponse,
+  KnowledgeRow,
+} from "@cogni/node-contracts";
+import {
+  DataGrid,
+  DataGridContainer,
+} from "@cogni/node-ui-kit/reui/data-grid/data-grid";
+import { DataGridColumnVisibility } from "@cogni/node-ui-kit/reui/data-grid/data-grid-column-visibility";
+import { DataGridPagination } from "@cogni/node-ui-kit/reui/data-grid/data-grid-pagination";
+import { DataGridTable } from "@cogni/node-ui-kit/reui/data-grid/data-grid-table";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type ColumnFiltersState,
+  getCoreRowModel,
+  getFacetedRowModel,
+  getFacetedUniqueValues,
+  getFilteredRowModel,
+  getPaginationRowModel,
+  getSortedRowModel,
+  type SortingState,
+  useReactTable,
+  type VisibilityState,
+} from "@tanstack/react-table";
+import {
+  GitBranch,
+  GitMerge,
+  Library,
+  Network,
+  Plus,
+  Settings2,
+  Tags,
+} from "lucide-react";
+import { useRouter, useSearchParams } from "next/navigation";
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+
+import { Button, Input } from "@/components";
+
+import { closeContribution } from "./_api/closeContribution";
+import { fetchContributions } from "./_api/fetchContributions";
+import { fetchDomains } from "./_api/fetchDomains";
+import { fetchKnowledge } from "./_api/fetchKnowledge";
+import { mergeContribution } from "./_api/mergeContribution";
+import { AddDomainSheet } from "./_components/AddDomainSheet";
+import { BoundedBrowse } from "./_components/BoundedBrowse";
+import { ContributionDetail } from "./_components/ContributionDetail";
+import { knowledgeColumns } from "./_components/columns";
+import { buildContributionColumns } from "./_components/contribution-columns";
+import { domainColumns } from "./_components/domain-columns";
+import { GraphView } from "./_components/GraphView";
+import { KnowledgeDetail } from "./_components/KnowledgeDetail";
+
+type ViewMode = "browse" | "graph" | "chains" | "domains" | "inbox";
+
+/** Tab order is the visual order; arrow keys walk it. */
+const MODES: readonly ViewMode[] = [
+  "browse",
+  "graph",
+  "chains",
+  "domains",
+  "inbox",
+];
+
+const EDO_ENTRY_TYPES: ReadonlySet<string> = new Set([
+  "hypothesis",
+  "decision",
+  "outcome",
+  "event",
+]);
+
+function isMode(v: string | null): v is ViewMode {
+  return (
+    v === "browse" ||
+    v === "domains" ||
+    v === "inbox" ||
+    v === "chains" ||
+    v === "graph"
+  );
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "Contribution action failed.";
+}
+
+interface KnowledgeDashboardViewProps {
+  /** SSR-seeded legacy Chains list; never read for Browse/Graph. */
+  readonly initialList?: KnowledgeListResponse | undefined;
+  /** SSR-seeded domain registry. */
+  readonly initialDomains?: DomainsListResponse | undefined;
+  /** Content-free seed for the Browse tab. Graph reads the whole corpus client-side, revalidated by revision (ETag/304). */
+  readonly initialBrowse?: KnowledgeBrowsePage | undefined;
+}
+
+export function KnowledgeDashboardView({
+  initialList,
+  initialDomains,
+  initialBrowse,
+}: KnowledgeDashboardViewProps = {}) {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const queryClient = useQueryClient();
+
+  // The URL owns the mode. Local state only makes a click feel instant; it is
+  // re-synced whenever the URL changes (back/forward, refresh, deep link).
+  const rawMode = searchParams.get("mode");
+  const urlMode: ViewMode = isMode(rawMode) ? rawMode : "browse";
+  const [mode, setMode] = useState<ViewMode>(urlMode);
+  useEffect(() => setMode(urlMode), [urlMode]);
+
+  const setModeUrl = useCallback(
+    (next: ViewMode) => {
+      if (next === mode) return; // a no-op click adds no history entry
+      setMode(next);
+      const params = new URLSearchParams(searchParams.toString());
+      if (next === "browse") params.delete("mode");
+      else params.set("mode", next);
+      const qs = params.toString();
+      router.push(qs ? `/knowledge?${qs}` : "/knowledge", { scroll: false });
+    },
+    [mode, router, searchParams]
+  );
+
+  const knowledgeQuery = useQuery({
+    queryKey: ["knowledge", "list"],
+    queryFn: fetchKnowledge,
+    enabled: mode === "chains",
+    staleTime: 30_000,
+    initialData: initialList,
+  });
+
+  const domainsQuery = useQuery({
+    queryKey: ["knowledge", "domains"],
+    queryFn: fetchDomains,
+    enabled: mode === "domains",
+    staleTime: 30_000,
+    initialData: initialDomains,
+  });
+
+  const contributionsQuery = useQuery({
+    queryKey: ["knowledge", "contributions", "open"],
+    queryFn: () => fetchContributions("open"),
+    enabled: mode === "inbox",
+    staleTime: 15_000,
+  });
+
+  const openCount = contributionsQuery.data?.contributions.length ?? 0;
+
+  const tabRefs = useRef(new Map<ViewMode, HTMLButtonElement>());
+  const onTabKeyDown = useCallback((e: KeyboardEvent<HTMLDivElement>) => {
+    const current = MODES.findIndex(
+      (m) => tabRefs.current.get(m) === document.activeElement
+    );
+    if (current < 0) return;
+    const last = MODES.length - 1;
+    const next =
+      e.key === "ArrowRight"
+        ? current === last
+          ? 0
+          : current + 1
+        : e.key === "ArrowLeft"
+          ? current === 0
+            ? last
+            : current - 1
+          : e.key === "Home"
+            ? 0
+            : e.key === "End"
+              ? last
+              : null;
+    if (next === null) return;
+    e.preventDefault();
+    const target = MODES[next];
+    if (target) tabRefs.current.get(target)?.focus();
+  }, []);
+  const tabProps = (m: ViewMode) => ({
+    mode: m,
+    active: mode === m,
+    onClick: () => setModeUrl(m),
+    tabRef: (el: HTMLButtonElement | null) => {
+      if (el) tabRefs.current.set(m, el);
+      else tabRefs.current.delete(m);
+    },
+  });
+
+  // A failed merge used to be swallowed — the button flipped back with zero
+  // feedback and the contribution stayed open (bug.5120). Surface it INLINE on
+  // the failed row (which id + why), not as a detached page banner, so the
+  // reviewer can hand a fix off to the authoring AI agent right there.
+  const [mergeError, setMergeError] = useState<{
+    id: string;
+    reason: string;
+  } | null>(null);
+
+  const mergeMutation = useMutation({
+    mutationFn: (id: string) => mergeContribution(id),
+    onMutate: () => setMergeError(null),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["knowledge"] });
+    },
+    onError: (error, id) => setMergeError({ id, reason: errorMessage(error) }),
+  });
+
+  const closeMutation = useMutation({
+    mutationFn: (vars: { id: string; reason: string }) =>
+      closeContribution(vars.id, vars.reason),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["knowledge"] });
+    },
+  });
+
+  const [addDomainOpen, setAddDomainOpen] = useState(false);
+
+  return (
+    <div className="flex flex-col gap-4 p-5 md:p-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <h1 className="font-semibold text-xl tracking-tight md:text-2xl">
+            Knowledge
+          </h1>
+          <span className="text-muted-foreground text-xs">
+            What this node has learned · <code className="font-mono">main</code>
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {mode === "domains" && (
+            <Button
+              type="button"
+              size="sm"
+              className="h-9 gap-1.5"
+              onClick={() => setAddDomainOpen(true)}
+            >
+              <Plus className="size-3.5" />
+              Add domain
+            </Button>
+          )}
+          <div
+            role="tablist"
+            aria-label="Knowledge views"
+            onKeyDown={onTabKeyDown}
+            className="inline-flex max-w-full flex-wrap items-center rounded-lg border border-border/60 bg-muted/40 p-0.5"
+          >
+            <ModeButton
+              {...tabProps("browse")}
+              label="Browse"
+              icon={<Library className="size-3.5" />}
+            />
+            <ModeButton
+              {...tabProps("graph")}
+              label="Graph"
+              icon={<Network className="size-3.5" />}
+            />
+            <ModeButton
+              {...tabProps("chains")}
+              label="Chains"
+              icon={<GitBranch className="size-3.5" />}
+            />
+            <ModeButton
+              {...tabProps("domains")}
+              label="Domains"
+              icon={<Tags className="size-3.5" />}
+            />
+            <ModeButton
+              {...tabProps("inbox")}
+              label="Inbox"
+              {...(!contributionsQuery.data
+                ? {
+                    badge: "—",
+                    badgeLabel: "Inbox not loaded; open Inbox to load",
+                  }
+                : {})}
+              icon={<GitMerge className="size-3.5" />}
+              {...(openCount > 0
+                ? {
+                    badge: openCount,
+                    badgeLabel: `${openCount} open ${openCount === 1 ? "contribution" : "contributions"}`,
+                  }
+                : {})}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div
+        role="tabpanel"
+        id="knowledge-tabpanel"
+        aria-labelledby={`knowledge-tab-${mode}`}
+        className="flex min-w-0 flex-col gap-4"
+      >
+        {mode === "browse" && <BoundedBrowse initialData={initialBrowse} />}
+        {mode === "chains" && (
+          <BrowsePanel
+            rows={(knowledgeQuery.data?.items ?? []).filter((r) =>
+              EDO_ENTRY_TYPES.has(r.entryType)
+            )}
+            isLoading={knowledgeQuery.isLoading}
+            error={knowledgeQuery.error}
+            mode="chains"
+          />
+        )}
+        {mode === "graph" && <GraphView />}
+        {mode === "domains" && (
+          <DomainsPanel
+            rows={domainsQuery.data?.domains ?? []}
+            isLoading={domainsQuery.isLoading}
+            error={domainsQuery.error}
+            onAddDomain={() => setAddDomainOpen(true)}
+          />
+        )}
+        {mode === "inbox" && (
+          <InboxPanel
+            rows={contributionsQuery.data?.contributions ?? []}
+            isLoading={contributionsQuery.isLoading}
+            error={contributionsQuery.error}
+            mergeErrorId={mergeError?.id ?? null}
+            mergeErrorReason={mergeError?.reason ?? null}
+            busyId={
+              mergeMutation.isPending ? (mergeMutation.variables ?? null) : null
+            }
+            rejectBusyId={
+              closeMutation.isPending
+                ? (closeMutation.variables?.id ?? null)
+                : null
+            }
+            onMerge={(r) => mergeMutation.mutate(r.contributionId)}
+            onReject={(id, reason) => closeMutation.mutate({ id, reason })}
+          />
+        )}
+      </div>
+
+      <AddDomainSheet
+        open={addDomainOpen}
+        onOpenChange={setAddDomainOpen}
+        onCreated={() => {
+          queryClient.invalidateQueries({ queryKey: ["knowledge", "domains"] });
+        }}
+      />
+    </div>
+  );
+}
+
+function ModeButton({
+  mode,
+  active,
+  onClick,
+  tabRef,
+  label,
+  icon,
+  badge,
+  badgeLabel,
+}: {
+  readonly mode: ViewMode;
+  readonly active: boolean;
+  readonly onClick: () => void;
+  readonly tabRef: (el: HTMLButtonElement | null) => void;
+  readonly label: string;
+  readonly icon: ReactNode;
+  readonly badge?: number | string;
+  /** Spoken instead of the terse badge text. */
+  readonly badgeLabel?: string;
+}) {
+  return (
+    <button
+      ref={tabRef}
+      type="button"
+      role="tab"
+      id={`knowledge-tab-${mode}`}
+      aria-selected={active}
+      aria-controls="knowledge-tabpanel"
+      tabIndex={active ? 0 : -1}
+      onClick={onClick}
+      className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+        active
+          ? "bg-background font-medium text-foreground shadow-sm"
+          : "text-muted-foreground hover:text-foreground"
+      }`}
+    >
+      <span aria-hidden="true" className="contents">
+        {icon}
+      </span>
+      {label}
+      {badge != null && (
+        <span className="ml-0.5 inline-flex min-w-5 justify-center rounded-md bg-warning/20 px-1 text-amber-900 text-xs tabular-nums dark:text-warning">
+          <span aria-hidden="true">{badge}</span>
+          {badgeLabel && <span className="sr-only">, {badgeLabel}</span>}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function BrowsePanel({
+  rows,
+  isLoading,
+  error,
+  mode,
+}: {
+  readonly rows: KnowledgeRow[];
+  readonly isLoading: boolean;
+  readonly error: unknown;
+  readonly mode: "browse" | "chains";
+}) {
+  const [sorting, setSorting] = useState<SortingState>([
+    { id: "createdAt", desc: true },
+  ]);
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
+  const [globalFilter, setGlobalFilter] = useState("");
+  const [columnVisibility, setColumnVisibility] = useState<VisibilityState>({});
+  const [selected, setSelected] = useState<KnowledgeRow | null>(null);
+
+  const rowsById = useMemo(
+    () => new Map(rows.map((row) => [row.id, row])),
+    [rows]
+  );
+
+  const table = useReactTable({
+    data: rows,
+    columns: knowledgeColumns,
+    state: { sorting, columnFilters, globalFilter, columnVisibility },
+    onSortingChange: setSorting,
+    onColumnFiltersChange: setColumnFilters,
+    onGlobalFilterChange: setGlobalFilter,
+    onColumnVisibilityChange: setColumnVisibility,
+    getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+    getFilteredRowModel: getFilteredRowModel(),
+    getPaginationRowModel: getPaginationRowModel(),
+    getFacetedRowModel: getFacetedRowModel(),
+    getFacetedUniqueValues: getFacetedUniqueValues(),
+    globalFilterFn: (row, _id, filterValue: string) => {
+      const q = filterValue.toLowerCase();
+      const d = rowsById.get(row.original.id);
+      if (!d) return false;
+      return (
+        d.id.toLowerCase().includes(q) ||
+        d.title.toLowerCase().includes(q) ||
+        d.content.toLowerCase().includes(q) ||
+        d.domain.toLowerCase().includes(q) ||
+        d.entryType.toLowerCase().includes(q) ||
+        (d.entityId?.toLowerCase().includes(q) ?? false)
+      );
+    },
+  });
+
+  return (
+    <>
+      <Toolbar
+        globalFilter={globalFilter}
+        onGlobalFilterChange={setGlobalFilter}
+        hasActiveFilters={columnFilters.length > 0}
+        onClearFilters={() => setColumnFilters([])}
+        table={table}
+        searchPlaceholder="Search id, title, content, domain, type…"
+      />
+      {error ? (
+        <p className="py-8 text-center text-destructive">
+          Failed to load knowledge.
+        </p>
+      ) : rows.length === 0 && !isLoading ? (
+        mode === "chains" ? (
+          <ChainsEmptyState />
+        ) : (
+          <BrowseEmptyState />
+        )
+      ) : (
+        <DataGrid
+          table={table}
+          recordCount={rows.length}
+          isLoading={isLoading}
+          loadingMode="skeleton"
+          onRowClick={(row) => setSelected(rowsById.get(row.id) ?? null)}
+          tableLayout={{
+            headerSticky: true,
+            headerBackground: true,
+            rowBorder: true,
+            dense: true,
+          }}
+          tableClassNames={{ bodyRow: "cursor-pointer" }}
+          emptyMessage="No knowledge entries match these filters."
+        >
+          <DataGridContainer className="overflow-x-auto">
+            <DataGridTable />
+          </DataGridContainer>
+          <DataGridPagination sizes={[25, 50, 100]} />
+        </DataGrid>
+      )}
+      <KnowledgeDetail
+        item={selected}
+        open={selected !== null}
+        onOpenChange={(o) => {
+          if (!o) setSelected(null);
+        }}
+      />
+    </>
+  );
+}
+
+function ChainsEmptyState() {
+  return (
+    <div className="flex flex-col items-center gap-2 rounded-lg border border-border/60 bg-muted/20 px-6 py-16 text-center">
+      <GitBranch className="size-8 text-muted-foreground/60" />
+      <p className="font-medium text-sm">No EDO entries yet.</p>
+      <p className="max-w-md text-muted-foreground text-xs leading-relaxed">
+        Chains view shows hypothesis / decision / outcome / event entries — the
+        causal scaffolding of the hypothesis loop. Land an EDO entry through{" "}
+        <code className="font-mono">/api/v1/edo/hypothesize</code> (or the agent
+        tool <code className="font-mono">core__edo_hypothesize</code>) and a
+        card will appear here.
+      </p>
+    </div>
+  );
+}
+
+function InboxPanel({
+  rows,
+  isLoading,
+  error,
+  busyId,
+  rejectBusyId,
+  mergeErrorId,
+  mergeErrorReason,
+  onMerge,
+  onReject,
+}: {
+  readonly rows: ContributionRecord[];
+  readonly isLoading: boolean;
+  readonly error: unknown;
+  readonly busyId: string | null;
+  readonly rejectBusyId: string | null;
+  readonly mergeErrorId: string | null;
+  readonly mergeErrorReason: string | null;
+  readonly onMerge: (row: ContributionRecord) => void;
+  readonly onReject: (id: string, reason: string) => void;
+}) {
+  const [sorting, setSorting] = useState<SortingState>([
+    { id: "createdAt", desc: true },
+  ]);
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
+  const [globalFilter, setGlobalFilter] = useState("");
+  const [columnVisibility, setColumnVisibility] = useState<VisibilityState>({});
+  const [selected, setSelected] = useState<ContributionRecord | null>(null);
+
+  const columns = useMemo(
+    () =>
+      buildContributionColumns({
+        onMerge,
+        onReject: (r) => setSelected(r),
+        busyId,
+        mergeErrorId,
+        mergeErrorReason,
+      }),
+    [onMerge, busyId, mergeErrorId, mergeErrorReason]
+  );
+
+  const table = useReactTable({
+    data: rows,
+    columns,
+    state: { sorting, columnFilters, globalFilter, columnVisibility },
+    onSortingChange: setSorting,
+    onColumnFiltersChange: setColumnFilters,
+    onGlobalFilterChange: setGlobalFilter,
+    onColumnVisibilityChange: setColumnVisibility,
+    getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+    getFilteredRowModel: getFilteredRowModel(),
+    getPaginationRowModel: getPaginationRowModel(),
+    getFacetedRowModel: getFacetedRowModel(),
+    getFacetedUniqueValues: getFacetedUniqueValues(),
+    globalFilterFn: (row, _id, filterValue: string) => {
+      const q = filterValue.toLowerCase();
+      const d = row.original;
+      return (
+        d.contributionId.toLowerCase().includes(q) ||
+        d.message.toLowerCase().includes(q) ||
+        d.principalId.toLowerCase().includes(q) ||
+        d.branch.toLowerCase().includes(q)
+      );
+    },
+  });
+
+  return (
+    <>
+      <Toolbar
+        globalFilter={globalFilter}
+        onGlobalFilterChange={setGlobalFilter}
+        hasActiveFilters={columnFilters.length > 0}
+        onClearFilters={() => setColumnFilters([])}
+        table={table}
+        searchPlaceholder="Search contributionId, message, principal…"
+      />
+      {error ? (
+        <p className="py-8 text-center text-destructive">
+          Failed to load contributions.
+        </p>
+      ) : rows.length === 0 && !isLoading ? (
+        <InboxEmptyState />
+      ) : (
+        <DataGrid
+          table={table}
+          recordCount={rows.length}
+          isLoading={isLoading}
+          loadingMode="skeleton"
+          onRowClick={(row) => setSelected(row)}
+          tableLayout={{
+            headerSticky: true,
+            headerBackground: true,
+            rowBorder: true,
+            dense: true,
+          }}
+          tableClassNames={{ bodyRow: "cursor-pointer" }}
+          emptyMessage="No contributions match these filters."
+        >
+          <DataGridContainer className="overflow-x-auto">
+            <DataGridTable />
+          </DataGridContainer>
+          <DataGridPagination sizes={[25, 50, 100]} />
+        </DataGrid>
+      )}
+      <ContributionDetail
+        item={selected}
+        open={selected !== null}
+        busy={busyId !== null && selected?.contributionId === busyId}
+        rejectBusy={
+          rejectBusyId !== null && selected?.contributionId === rejectBusyId
+        }
+        onOpenChange={(o) => {
+          if (!o) setSelected(null);
+        }}
+        onMerge={(r) => {
+          onMerge(r);
+          setSelected(null);
+        }}
+        onReject={(r, reason) => {
+          onReject(r.contributionId, reason);
+          setSelected(null);
+        }}
+      />
+    </>
+  );
+}
+
+function Toolbar({
+  globalFilter,
+  onGlobalFilterChange,
+  hasActiveFilters,
+  onClearFilters,
+  table,
+  searchPlaceholder,
+}: {
+  readonly globalFilter: string;
+  readonly onGlobalFilterChange: (v: string) => void;
+  readonly hasActiveFilters: boolean;
+  readonly onClearFilters: () => void;
+  // biome-ignore lint/suspicious/noExplicitAny: react-table generic boundary
+  readonly table: any;
+  readonly searchPlaceholder: string;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <Input
+        className="h-9 w-full sm:w-72"
+        placeholder={searchPlaceholder}
+        value={globalFilter}
+        onChange={(e) => onGlobalFilterChange(e.target.value)}
+      />
+      {hasActiveFilters && (
+        <button
+          type="button"
+          className="text-muted-foreground text-xs underline hover:text-foreground"
+          onClick={onClearFilters}
+        >
+          Clear filters
+        </button>
+      )}
+      <div className="ml-auto">
+        <DataGridColumnVisibility
+          table={table}
+          trigger={
+            <Button variant="outline" size="sm" className="h-9 gap-1.5">
+              <Settings2 className="size-3.5" />
+              Columns
+            </Button>
+          }
+        />
+      </div>
+    </div>
+  );
+}
+
+function BrowseEmptyState() {
+  return (
+    <div className="flex flex-col items-center gap-2 rounded-lg border border-border/60 bg-muted/20 px-6 py-16 text-center">
+      <Library className="size-8 text-muted-foreground/60" />
+      <p className="font-medium text-sm">
+        No knowledge yet on <code className="font-mono">main</code>.
+      </p>
+      <p className="max-w-md text-muted-foreground text-xs leading-relaxed">
+        Knowledge accumulates two ways: agents writing through{" "}
+        <code className="font-mono">core__knowledge_write</code> during runs,
+        and external contributors landing branches that you merge from the
+        Inbox. Both paths are live — the table fills as soon as either fires.
+      </p>
+    </div>
+  );
+}
+
+function InboxEmptyState() {
+  return (
+    <div className="flex flex-col items-center gap-2 rounded-lg border border-border/60 bg-muted/20 px-6 py-16 text-center">
+      <GitMerge className="size-8 text-muted-foreground/60" />
+      <p className="font-medium text-sm">Inbox empty.</p>
+      <p className="max-w-md text-muted-foreground text-xs leading-relaxed">
+        No external-agent contributions are waiting. Agents POST to{" "}
+        <code className="font-mono">/api/v1/knowledge/contributions</code> with
+        a Bearer token; the contributions land here for any signed-in user to
+        review and merge.
+      </p>
+    </div>
+  );
+}
+
+function DomainsPanel({
+  rows,
+  isLoading,
+  error,
+  onAddDomain,
+}: {
+  readonly rows: DomainRow[];
+  readonly isLoading: boolean;
+  readonly error: unknown;
+  readonly onAddDomain: () => void;
+}) {
+  const [sorting, setSorting] = useState<SortingState>([
+    { id: "id", desc: false },
+  ]);
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
+  const [globalFilter, setGlobalFilter] = useState("");
+  const [columnVisibility, setColumnVisibility] = useState<VisibilityState>({});
+
+  const table = useReactTable({
+    data: rows,
+    columns: domainColumns,
+    state: { sorting, columnFilters, globalFilter, columnVisibility },
+    onSortingChange: setSorting,
+    onColumnFiltersChange: setColumnFilters,
+    onGlobalFilterChange: setGlobalFilter,
+    onColumnVisibilityChange: setColumnVisibility,
+    getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+    getFilteredRowModel: getFilteredRowModel(),
+    getPaginationRowModel: getPaginationRowModel(),
+    getFacetedRowModel: getFacetedRowModel(),
+    getFacetedUniqueValues: getFacetedUniqueValues(),
+    globalFilterFn: (row, _id, filterValue: string) => {
+      const q = filterValue.toLowerCase();
+      const d = row.original;
+      return (
+        d.id.toLowerCase().includes(q) ||
+        d.name.toLowerCase().includes(q) ||
+        (d.description?.toLowerCase().includes(q) ?? false)
+      );
+    },
+  });
+
+  return (
+    <>
+      <Toolbar
+        globalFilter={globalFilter}
+        onGlobalFilterChange={setGlobalFilter}
+        hasActiveFilters={columnFilters.length > 0}
+        onClearFilters={() => setColumnFilters([])}
+        table={table}
+        searchPlaceholder="Search id, name, description…"
+      />
+      {error ? (
+        <p className="py-8 text-center text-destructive">
+          Failed to load domains.
+        </p>
+      ) : rows.length === 0 && !isLoading ? (
+        <DomainsEmptyState onAddDomain={onAddDomain} />
+      ) : (
+        <DataGrid
+          table={table}
+          recordCount={rows.length}
+          isLoading={isLoading}
+          loadingMode="skeleton"
+          tableLayout={{
+            headerSticky: true,
+            headerBackground: true,
+            rowBorder: true,
+            dense: true,
+          }}
+          emptyMessage="No domains match these filters."
+        >
+          <DataGridContainer className="overflow-x-auto">
+            <DataGridTable />
+          </DataGridContainer>
+          <DataGridPagination sizes={[25, 50, 100]} />
+        </DataGrid>
+      )}
+    </>
+  );
+}
+
+function DomainsEmptyState({
+  onAddDomain,
+}: {
+  readonly onAddDomain: () => void;
+}) {
+  return (
+    <div className="flex flex-col items-center gap-3 rounded-lg border border-border/60 bg-muted/20 px-6 py-16 text-center">
+      <Tags className="size-8 text-muted-foreground/60" />
+      <p className="font-medium text-sm">No domains registered.</p>
+      <p className="max-w-md text-muted-foreground text-xs leading-relaxed">
+        Operator base domains (<code className="font-mono">meta</code>,{" "}
+        <code className="font-mono">nodes</code>,{" "}
+        <code className="font-mono">infrastructure</code>,{" "}
+        <code className="font-mono">governance</code>) ship in the migrator — if
+        you see this screen, it hasn't run. Otherwise register an extension
+        domain.
+      </p>
+      <Button
+        type="button"
+        size="sm"
+        className="mt-2 h-9 gap-1.5"
+        onClick={onAddDomain}
+      >
+        <Plus className="size-3.5" />
+        Add domain
+      </Button>
+    </div>
+  );
+}

@@ -1,0 +1,77 @@
+name: Node Starter v0 CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - name: Enforce zero vendored packages/ directory
+        run: test ! -d packages
+      - name: Install from frozen lockfile (anonymous .tgz tarballs)
+        run: pnpm install --frozen-lockfile
+      - name: Build graphs package
+        run: pnpm build:packages
+      - name: Database schema drift check (over .tgz schemas)
+        run: pnpm db:check
+      - name: TypeScript typecheck (real Next.js 16 app + graphs)
+        run: pnpm typecheck
+      - name: Design tokens check
+        run: pnpm check:design-tokens
+      - name: Node declarations check
+        run: pnpm check:declarations
+      - name: Markdown refs check
+        run: pnpm check:markdown-refs
+
+  build:
+    needs: [static]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build real Next.js 16 Docker image (0 packages/)
+        run: |
+          docker build \
+            --build-arg BUILD_SHA=${{ github.sha }} \
+            --build-arg BUILD_COMMIT_TIME=$(date +%s) \
+            -t starter-dao-webapp-v0:ci .
+      - name: Container boot + livez/version/SSR probe
+        run: |
+          docker run -d --name app \
+            -e PORT=3200 \
+            -e AUTH_SECRET=test-v0-secret-min-32-chars-xxxxxxxxxxxx \
+            -e NEXTAUTH_SECRET=test-v0-secret-min-32-chars-xxxxxxxxxxxx \
+            -e NEXTAUTH_URL=http://127.0.0.1:3200 \
+            -e DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres \
+            -p 13200:3200 \
+            starter-dao-webapp-v0:ci
+          trap "docker logs app || true; docker rm -f app || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:13200/livez >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          echo "=== /livez ==="
+          curl -i -sS http://127.0.0.1:13200/livez && echo
+          echo "=== /version ==="
+          curl -i -sS http://127.0.0.1:13200/version && echo
+          echo "=== /.well-known/agent.json ==="
+          curl -i -sS http://127.0.0.1:13200/.well-known/agent.json | head -c 500 && echo
+          echo "=== / (SSR HTML) ==="
+          STATUS=$(curl -s -o /tmp/home.html -w "%{http_code}" http://127.0.0.1:13200/)
+          echo "GET / HTTP_STATUS=$STATUS bytes=$(wc -c < /tmp/home.html)"
+          head -c 400 /tmp/home.html && echo
