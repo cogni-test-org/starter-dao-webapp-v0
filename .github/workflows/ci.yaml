@@ -51,11 +51,18 @@ jobs:
       - name: Container boot + livez/version/SSR probe
         run: |
           docker run -d --name app \
+            -e APP_ENV=test \
             -e PORT=3200 \
             -e AUTH_SECRET=test-v0-secret-min-32-chars-xxxxxxxxxxxx \
             -e NEXTAUTH_SECRET=test-v0-secret-min-32-chars-xxxxxxxxxxxx \
             -e NEXTAUTH_URL=http://127.0.0.1:3200 \
-            -e DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres \
+            -e DATABASE_URL=postgres://app_user:test@127.0.0.1:5432/postgres \
+            -e DATABASE_SERVICE_URL=postgres://app_service:test@127.0.0.1:5432/postgres \
+            -e LITELLM_MASTER_KEY=test-master-key \
+            -e SCHEDULER_API_TOKEN=test-scheduler-token \
+            -e BILLING_INGEST_TOKEN=test-billing-token \
+            -e TEMPORAL_ADDRESS=127.0.0.1:7233 \
+            -e TEMPORAL_NAMESPACE=default \
             -p 13200:3200 \
             starter-dao-webapp-v0:ci
           trap "docker logs app || true; docker rm -f app || true" EXIT
@@ -66,12 +73,15 @@ jobs:
             sleep 1
           done
           echo "=== /livez ==="
-          curl -i -sS http://127.0.0.1:13200/livez && echo
+          curl -fsS http://127.0.0.1:13200/livez && echo
           echo "=== /version ==="
-          curl -i -sS http://127.0.0.1:13200/version && echo
+          VER_JSON=$(curl -fsS http://127.0.0.1:13200/version)
+          echo "$VER_JSON"
+          echo "$VER_JSON" | grep -q "${{ github.sha }}"
           echo "=== /.well-known/agent.json ==="
-          curl -i -sS http://127.0.0.1:13200/.well-known/agent.json | head -c 500 && echo
+          curl -fsS http://127.0.0.1:13200/.well-known/agent.json | head -c 500 && echo
           echo "=== / (SSR HTML) ==="
           STATUS=$(curl -s -o /tmp/home.html -w "%{http_code}" http://127.0.0.1:13200/)
           echo "GET / HTTP_STATUS=$STATUS bytes=$(wc -c < /tmp/home.html)"
+          test "$STATUS" = "200"
           head -c 400 /tmp/home.html && echo
