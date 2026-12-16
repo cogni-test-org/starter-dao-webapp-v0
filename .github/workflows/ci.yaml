@@ -59,8 +59,8 @@ jobs:
             -e DATABASE_URL=postgres://app_user:test@127.0.0.1:5432/postgres \
             -e DATABASE_SERVICE_URL=postgres://app_service:test@127.0.0.1:5432/postgres \
             -e LITELLM_MASTER_KEY=test-master-key \
-            -e SCHEDULER_API_TOKEN=test-scheduler-token \
-            -e BILLING_INGEST_TOKEN=test-billing-token \
+            -e SCHEDULER_API_TOKEN=test-scheduler-token-min-32-chars-xxxxxxxx \
+            -e BILLING_INGEST_TOKEN=test-billing-token-min-32-chars-xxxxxxxxxx \
             -e TEMPORAL_ADDRESS=127.0.0.1:7233 \
             -e TEMPORAL_NAMESPACE=default \
             -p 13200:3200 \
